@@ -1,0 +1,55 @@
+name: Retry unavailable macOS runner
+
+on:
+  workflow_run:
+    workflows: ["4. Build xDrip4iOS"]
+    branches: [master]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    # Allow up to three retries of a build that GitHub could not start.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 4 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/build_xdrip.yml' &&
+      (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Retry only if GitHub could not allocate a Mac
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          job=$(gh api "$repo/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" | jq -r '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | select(length == 1) | .[0]
+            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
+            | select(any(.labels[]; startswith("macos-") or startswith("xcode-")))
+            | .id')
+          if [[ -z "$job" ]]; then
+            echo "No unassigned macOS job to retry."
+            exit 0
+          fi
+
+          annotations=$(gh api "$repo/check-runs/$job/annotations")
+          if ! jq -e 'any(.[]; .message == "The job was not acquired by Runner of type hosted even after multiple attempts")' <<< "$annotations" >/dev/null; then
+            echo "GitHub did not report a runner allocation failure."
+            exit 0
+          fi
+
+          # A newer build or a manual retry may already have superseded this attempt.
+          latest=$(gh api "$repo/actions/workflows/build_xdrip.yml/runs?branch=master&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.id)/\(.run_attempt)/\(.conclusion)"')
+          if [[ "$latest" == "$RUN_ID/$ATTEMPT/failure" ]]; then
+            gh api --method POST "$repo/actions/runs/$RUN_ID/rerun-failed-jobs"
+          fi
